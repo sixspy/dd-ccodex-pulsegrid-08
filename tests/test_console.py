@@ -164,5 +164,10 @@ def test_no_isomorphic_pair_and_loader():
     ]
     for module in modules:
         report = module.run_stub({})
-        assert report["armed"] is False
+        if module.describe()["id"] == 8:
+            # pulsegrid-08 已武装为乙路径：隔离留证，不补零入正式册。
+            assert report["armed"] is True
+            assert report["policy"] == "乙"
+        else:
+            assert report["armed"] is False
         assert "telemetry_ledger" not in Path(module.__file__).read_text(encoding="utf-8")

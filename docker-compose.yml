@@ -7,6 +7,7 @@ services:
       PULSEGRID_DB: /data/pulsegrid.sqlite
       PULSEGRID_HMAC_PATH: /data/hmac.secret
       PULSEGRID_FIXTURES: /app/fixtures
+      PULSEGRID_MEM_LIMIT_MB: "256"
       PYTHONPATH: /app/backend
     volumes:
       - pulsegrid_data:/data

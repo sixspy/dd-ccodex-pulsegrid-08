@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from pulsegrid.http.deps import get_principal
+from pulsegrid.pipeline import half_policy
 from pulsegrid.pipeline.hexbody import HexSyntax
 from pulsegrid.security.hmac_session import Principal
 
@@ -54,3 +55,11 @@ def ingest(body: IngestBody, request: Request, principal: Principal = Depends(ge
         )
     except HexSyntax as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
+
+
+@router.get("/policy")
+def policy(principal: Principal = Depends(get_principal)) -> dict:
+    """厂站针对半截信息体的唯一口径。只读，不给改口入口。"""
+    del principal
+    return half_policy.brief()
+

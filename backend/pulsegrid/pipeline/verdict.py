@@ -24,6 +24,9 @@ class FrameVerdict:
     hex_slice: str = ""
     bay_code: str = ""
     objects: list[dict] = field(default_factory=list)
+    payload_complete: bool = True
+    completeness: str = "完整"
+    half_info: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -44,4 +47,7 @@ class FrameVerdict:
             "hex_slice": self.hex_slice,
             "bay_code": self.bay_code,
             "objects": self.objects,
+            "payload_complete": self.payload_complete,
+            "completeness": self.completeness,
+            "half_info": self.half_info,
         }

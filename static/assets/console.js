@@ -20,6 +20,10 @@ createApp({
     const quarantine = ref([]);
     const links = ref([]);
     const frames = ref([]);
+    const payloadInfo = ref(null);
+    const policy = ref(null);
+    const duty = ref(null);
+    const summary = ref(null);
     const batchNo = ref("");
     const hexBody = ref("");
     const note = ref("");
@@ -74,18 +78,24 @@ createApp({
     }
 
     async function refresh() {
-      const [yard, box, tel, quar, board] = await Promise.all([
+      const [yard, box, tel, quar, board, contract, meter, tally] = await Promise.all([
         api("/api/stream/yard"),
         api("/api/stream/inbox"),
         api("/api/ledger/telemetry"),
         api("/api/ledger/quarantine"),
         api("/api/ledger/link-board"),
+        api("/api/stream/policy"),
+        api("/api/ledger/duty"),
+        api("/api/ledger/quarantine-summary"),
       ]);
       stations.value = yard.stations || [];
       inbox.value = box.rows || [];
       telemetry.value = tel.rows || [];
       quarantine.value = quar.rows || [];
       links.value = board.rows || [];
+      policy.value = contract || null;
+      duty.value = meter || null;
+      summary.value = tally || null;
     }
 
     async function enter() {
@@ -136,6 +146,7 @@ createApp({
           body: JSON.stringify({ hex_body: hexBody.value, note: note.value }),
         });
         frames.value = result.frames || [];
+        payloadInfo.value = result.payload || null;
       } catch (err) {
         error.value = err.message || "预览失败";
       } finally {
@@ -156,6 +167,7 @@ createApp({
           }),
         });
         frames.value = result.frames || [];
+        payloadInfo.value = result.payload || null;
         await refresh();
       } catch (err) {
         error.value = err.message || "入册失败";
@@ -165,6 +177,7 @@ createApp({
     }
 
     function showRow(row) {
+      const half = Boolean(row.half_info);
       frames.value = [{
         index: row.frame_index,
         kind: "I",
@@ -177,6 +190,9 @@ createApp({
         ioa: row.ioa,
         hex_slice: row.hex_slice || "",
         objects: [],
+        payload_complete: !row.reason_code,
+        completeness: row.reason_code ? (half ? "半截" : "残缺") : "完整",
+        half_info: half,
       }];
     }
 
@@ -195,6 +211,7 @@ createApp({
 
     return {
       badge, pin, me, stations, inbox, telemetry, quarantine, links, frames,
+      payloadInfo, policy, duty, summary,
       batchNo, hexBody, note, selected, clock, error, busy, signedIn,
       visibleTelemetry, visibleQuarantine, linkHint, selectedBay,
       enter, logout, chooseBay, fillSample, preview, ingest, showRow,
@@ -221,9 +238,17 @@ createApp({
           <span class="pill">遥测 {{ telemetry.length }}</span>
           <span class="pill">隔离 {{ quarantine.length }}</span>
           <span class="pill">链路 {{ links.length }}</span>
+          <span class="pill" v-if="summary && summary.half_info">半截留证 {{ summary.half_info }}</span>
+          <span class="pill" :class="duty && !duty.within_limit ? 'warn' : ''" v-if="duty">
+            内存 {{ duty.rss_mb }} / {{ duty.limit_mb }} MB
+          </span>
         </div>
         <button @click="logout">交班</button>
       </header>
+      <div class="contract" v-if="policy">
+        半截信息体口径：<strong>{{ policy.policy }} 路径 · {{ policy.policy_title }}</strong>
+        <span>{{ policy.policy_text }}</span>
+      </div>
       <aside class="bay">
         <h2>间隔树</h2>
         <div v-for="station in stations" :key="station.code">
@@ -257,13 +282,22 @@ createApp({
         <div class="pane">
           <h2>即时译码</h2>
           <div class="decode">
+            <div class="payload" v-if="payloadInfo">
+              <span :class="payloadInfo.half_frames || payloadInfo.incomplete_frames ? 'bad' : 'ok'">
+                载荷完整面：{{ payloadInfo.complete_frames }} 完整 / {{ payloadInfo.half_frames }} 半截<template v-if="payloadInfo.incomplete_frames"> / {{ payloadInfo.incomplete_frames }} 残缺</template>
+              </span>
+              <span class="muted">入册 {{ payloadInfo.ledger_frames }} 帧 · 隔离 {{ payloadInfo.quarantine_frames }} 帧</span>
+            </div>
             <div v-if="!frames.length" class="empty">预览或入册后，帧裁决显示在这里。</div>
             <article v-for="frame in frames" :key="frame.index" class="frame">
               <div :class="frame.disposition === 'quarantine' ? 'bad' : (frame.disposition === 'link' ? 'linkish' : 'ok')">
                 #{{ frame.index }} {{ frame.kind }} · {{ frame.disposition === 'ledger' ? '入册' : (frame.disposition === 'link' ? '链路' : '隔离') }}
+                <span class="tag" :class="frame.half_info ? 'bad' : (frame.payload_complete ? 'ok' : 'linkish')">{{ frame.completeness }}</span>
               </div>
               <div>{{ frame.summary }}</div>
-              <div class="muted" v-if="frame.type_name">{{ frame.type_name }} · {{ frame.cot_name }} · IOA {{ frame.ioa }}</div>
+              <div class="muted" v-if="frame.type_name">
+                {{ frame.type_name }} · {{ frame.cot_name }}<template v-if="frame.ioa !== null && frame.ioa !== undefined"> · IOA {{ frame.ioa }}</template>
+              </div>
               <div class="bad" v-if="frame.reason_text">{{ frame.reason_text }}</div>
               <div class="hex" v-if="frame.hex_slice">{{ frame.hex_slice }}</div>
             </article>
@@ -290,11 +324,14 @@ createApp({
         <div class="dock-col">
           <h2>隔离廊</h2>
           <table>
-            <thead><tr><th>批次</th><th>原因</th><th>说明</th></tr></thead>
+            <thead><tr><th>批次</th><th>原因</th><th>留证</th><th>说明</th></tr></thead>
             <tbody>
               <tr v-for="row in visibleQuarantine" :key="row.id" @click="showRow(row)">
                 <td>{{ row.batch_no }}</td>
                 <td class="bad">{{ row.reason_code }}</td>
+                <td>
+                  <span class="tag" :class="row.half_info ? 'bad' : 'linkish'">{{ row.half_info ? '半截' : '其他' }}</span>
+                </td>
                 <td>{{ row.reason_text }}</td>
               </tr>
             </tbody>

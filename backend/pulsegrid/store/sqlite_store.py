@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS quarantine_lane (
     type_id INTEGER,
     common_addr INTEGER,
     ioa INTEGER,
+    half_info INTEGER NOT NULL DEFAULT 0,
     recorded_at TEXT NOT NULL,
     FOREIGN KEY (inbox_id) REFERENCES apdu_inbox(id)
 );
@@ -123,6 +124,10 @@ class SqliteStore:
 
     def ensure_schema(self) -> None:
         self.conn.executescript(SCHEMA)
+        # 旧库补列：隔离廊的半截留证标记。
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(quarantine_lane)")}
+        if "half_info" not in cols:
+            self.conn.execute("ALTER TABLE quarantine_lane ADD COLUMN half_info INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
 
     def _count(self, table: str) -> int:
@@ -234,6 +239,12 @@ class SqliteStore:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def quarantine_summary(self) -> dict:
+        total = int(self.conn.execute("SELECT COUNT(*) AS n FROM quarantine_lane").fetchone()["n"])
+        half = int(self.conn.execute("SELECT COUNT(*) AS n FROM quarantine_lane WHERE half_info = 1").fetchone()["n"])
+        ledger = int(self.conn.execute("SELECT COUNT(*) AS n FROM telemetry_ledger").fetchone()["n"])
+        return {"quarantine_total": total, "half_info": half, "telemetry_total": ledger}
+
     def insert_inbox(self, batch_no: str, hex_body: str, note: str, frame_count: int, badge: str) -> int:
         cur = self.conn.execute(
             """
@@ -277,8 +288,8 @@ class SqliteStore:
             """
             INSERT INTO quarantine_lane (
                 inbox_id, batch_no, frame_index, reason_code, reason_text, hex_slice,
-                type_id, common_addr, ioa, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                type_id, common_addr, ioa, half_info, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 row["inbox_id"],
@@ -290,6 +301,7 @@ class SqliteStore:
                 row.get("type_id"),
                 row.get("common_addr"),
                 row.get("ioa"),
+                1 if row.get("half_info") else 0,
                 utc_stamp(),
             ),
         )

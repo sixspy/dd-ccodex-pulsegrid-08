@@ -36,6 +36,7 @@ class Settings:
     hmac_secret: bytes
     token_ttl: int
     demo: bool
+    memory_limit_mb: int
 
 
 def load_settings() -> Settings:
@@ -48,6 +49,11 @@ def load_settings() -> Settings:
         ttl = max(300, int(ttl_raw))
     except ValueError:
         ttl = 43200
+    limit_raw = os.environ.get("PULSEGRID_MEM_LIMIT_MB", "256").strip()
+    try:
+        memory_limit_mb = max(64, int(limit_raw))
+    except ValueError:
+        memory_limit_mb = 256
     return Settings(
         root=ROOT,
         db_path=db_path,
@@ -55,4 +61,5 @@ def load_settings() -> Settings:
         hmac_secret=_read_secret(hmac_path, env_key),
         token_ttl=ttl,
         demo=_as_bool("PULSEGRID_DEMO", "1"),
+        memory_limit_mb=memory_limit_mb,
     )

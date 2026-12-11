@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from pulsegrid.asdu.cot_book import cot_fits
+from threading import RLock
+
+from pulsegrid.asdu.cot_book import cot_fits, cot_label
 from pulsegrid.asdu.decode import AsduView, decode_asdu
 from pulsegrid.asdu.measurand import ENGINEERING_TYPES
 from pulsegrid.asdu.type_catalog import TypeCatalog
 from pulsegrid.link.apci import parse_apci
 from pulsegrid.link.seq_window import PeerSlot
+from pulsegrid.pipeline import half_policy
 from pulsegrid.pipeline.hexbody import FrameSlice, HexSyntax, ca_hint, parse_hex, split_apdu
 from pulsegrid.pipeline.reasons import explain
 from pulsegrid.pipeline.verdict import FrameVerdict
@@ -35,15 +38,23 @@ class Dispatcher:
         self.store = store
         self.yard = yard
         self.catalog = catalog
+        # 单连接 sqlite 不并发写。风暴压测两路并投时由这把锁串行化，
+        # 半截与完整帧不会在同一次读-改-写里互相覆盖。
+        self._write_lock = RLock()
 
     def preview(self, hex_body: str, note: str, badge: str) -> dict:
         slices = self._slices(hex_body)
         slots = self._load_slots()
         verdicts = self._walk(slices, slots, badge, note)
-        return {"frames": [item.to_dict() for item in verdicts]}
+        frames = [item.to_dict() for item in verdicts]
+        return {"frames": frames, "payload": half_policy.summarize(frames)}
 
     def ingest(self, *, badge: str, batch_no: str, hex_body: str, note: str) -> dict:
         slices = self._slices(hex_body)
+        with self._write_lock:
+            return self._ingest_locked(badge=badge, batch_no=batch_no, hex_body=hex_body, note=note, slices=slices)
+
+    def _ingest_locked(self, *, badge: str, batch_no: str, hex_body: str, note: str, slices) -> dict:
         with self.store.transaction():
             slots = self._load_slots()
             verdicts = self._walk(slices, slots, badge, note)
@@ -85,19 +96,22 @@ class Dispatcher:
                             "type_id": item.type_id,
                             "common_addr": item.common_addr,
                             "ioa": item.ioa,
+                            "half_info": item.half_info,
                         }
                     )
                     quarantine_rows += 1
             for slot in slots.values():
                 if slot.dirty:
                     self.store.save_link(slot.to_row())
+        frames = [item.to_dict() for item in verdicts]
         return {
             "inbox_id": inbox_id,
             "batch_no": batch_no,
             "frame_count": len(verdicts),
             "ledger_rows": ledger_rows,
             "quarantine_rows": quarantine_rows,
-            "frames": [item.to_dict() for item in verdicts],
+            "frames": frames,
+            "payload": half_policy.summarize(frames),
         }
 
     def _slices(self, hex_body: str) -> list[FrameSlice]:
@@ -136,15 +150,16 @@ class Dispatcher:
         for index, piece in enumerate(slices):
             hx = piece.raw.hex()
             if piece.garbage:
-                verdicts.append(self._bad(index, hx, "BAD", "APCI_START", "出现无法对齐的字节"))
+                verdicts.append(
+                    self._bad(index, hx, "BAD", "APCI_START", "出现无法对齐的字节", payload_complete=False, half=False)
+                )
                 continue
             if piece.broken:
-                detail = "声明长度超出剩余缓冲" if piece.declared is not None else "长度字节缺失"
-                verdicts.append(self._bad(index, hx, "BAD", "APCI_LEN", detail))
+                verdicts.append(self._on_broken(index, hx, piece))
                 continue
             apci = parse_apci(piece.raw)
             if apci.error:
-                verdicts.append(self._bad(index, hx, "BAD", apci.error, ""))
+                verdicts.append(self._bad(index, hx, "BAD", apci.error, "", payload_complete=False, half=False))
                 continue
             if apci.kind == "U":
                 verdicts.append(self._on_u(index, hx, apci, slots, hinted, focus))
@@ -157,6 +172,59 @@ class Dispatcher:
                 focus = focus_ca
             verdicts.append(verdict)
         return verdicts
+
+    def _on_broken(self, index: int, hx: str, piece: FrameSlice) -> FrameVerdict:
+        """被截断的帧：报头能读出信息体宽度却短于约定，就是半截信息体。"""
+        reason = self._half_from_prefix(piece.raw)
+        if reason is not None:
+            verdict = self._bad(index, hx, "BAD", "INFO_HALF", reason, payload_complete=False, half=True)
+            self._fill_prefix(verdict, piece.raw)
+            return verdict
+        detail = "声明长度超出剩余缓冲" if piece.declared is not None else "长度字节缺失"
+        verdict = self._bad(index, hx, "BAD", "APCI_LEN", detail, payload_complete=False, half=False)
+        self._fill_prefix(verdict, piece.raw)
+        return verdict
+
+    def _fill_prefix(self, verdict: FrameVerdict, raw: bytes) -> None:
+        """把截断帧里仍能读出的报头字段补到裁决上，供调度台定位。"""
+        if len(raw) < 8 or (raw[2] & 0x01):
+            return
+        verdict.kind = "I"
+        ns = ((raw[3] << 8) | raw[2]) >> 1
+        nr = ((raw[5] << 8) | raw[4]) >> 1
+        verdict.ns = ns
+        verdict.nr = nr
+        asdu = raw[6:]
+        if len(asdu) < 6:
+            return
+        verdict.type_id = asdu[0]
+        spec = self.catalog.get(asdu[0])
+        if spec is not None:
+            verdict.type_name = spec.title_zh
+        verdict.cot = asdu[2]
+        verdict.cot_name = cot_label(asdu[2])
+        verdict.common_addr = asdu[4] | (asdu[5] << 8)
+
+    def _half_from_prefix(self, raw: bytes) -> str | None:
+        """在截断帧里尽量读出 ASDU 头部，判断信息体是否少于报头约定。"""
+        if len(raw) < 8 or (raw[2] & 0x01):
+            return None
+        asdu = raw[6:]
+        if len(asdu) < 6:
+            if len(asdu) > 1:
+                return "ASDU头部在信息体前被截断"
+            return None
+        type_id = asdu[0]
+        count = asdu[1] & 0x7F
+        sequential = bool(asdu[1] & 0x80)
+        spec = self.catalog.get(type_id)
+        if spec is None or count <= 0:
+            return None
+        body = len(asdu) - 6
+        need = (3 + count * spec.info_width) if sequential else count * (3 + spec.info_width)
+        if body < need:
+            return f"报头约定信息体{need}字节，实收{body}字节，帧被截断"
+        return None
 
     def _pick_ca(self, hinted: int | None, focus: int | None) -> int:
         if hinted is not None:
@@ -185,8 +253,20 @@ class Dispatcher:
 
     def _on_i(self, index, hx, apci, slots, badge) -> tuple[FrameVerdict, int | None]:
         if not apci.asdu:
-            return self._bad(index, hx, "I", "ASDU_SHORT", "", ns=apci.ns, nr=apci.nr), None
+            return self._bad(index, hx, "I", "ASDU_SHORT", "", ns=apci.ns, nr=apci.nr, payload_complete=False, half=True), None
         view = decode_asdu(apci.asdu, self.catalog)
+        # 链路序列先于应用层校验推进：报头可读的 I 帧都占用发送序号，
+        # 否则同批后续完整帧会被误判 SEQ_GAP。（乙路径）
+        # ASDU_HEAD 连公共地址都没读出，不占用任何对端窗口。
+        slot = None
+        if view.error_code != "ASDU_HEAD" and (view.common_addr == 0 or self.yard.has_ca(view.common_addr)):
+            slot = self._slot_for(slots, view.common_addr)
+        if slot is not None:
+            decision = slot.accept_i(apci.ns or 0, apci.nr or 0, badge)
+            if not decision.ok:
+                verdict = self._from_view(index, hx, view, "quarantine", decision.reason, decision.detail, apci.ns, apci.nr)
+                verdict.objects = []
+                return verdict, view.common_addr
         if view.error_code:
             return self._from_view(index, hx, view, "quarantine", view.error_code, view.error_text, apci.ns, apci.nr), view.common_addr or None
         if not cot_fits(view.direction, view.cot):
@@ -199,14 +279,8 @@ class Dispatcher:
             verdict.bay_code = bay
             verdict.objects = []
             return verdict, view.common_addr
-        slot = self._slot_for(slots, view.common_addr)
         if slot is None:
             return self._from_view(index, hx, view, "quarantine", "CA_UNKNOWN", "", apci.ns, apci.nr), None
-        decision = slot.accept_i(apci.ns or 0, apci.nr or 0, badge)
-        if not decision.ok:
-            verdict = self._from_view(index, hx, view, "quarantine", decision.reason, decision.detail, apci.ns, apci.nr)
-            verdict.objects = []
-            return verdict, view.common_addr
         if view.formal == 0:
             slot.u_testfr += 1
             summary = "、".join(obj["value_text"] for obj in shaped) or view.type_name
@@ -250,7 +324,8 @@ class Dispatcher:
             )
         return shaped, None
 
-    def _bad(self, index, hx, kind, code, detail, common_addr=None, ns=None, nr=None) -> FrameVerdict:
+    def _bad(self, index, hx, kind, code, detail, common_addr=None, ns=None, nr=None, payload_complete=True, half=None) -> FrameVerdict:
+        half_info = half_policy.is_half(code) if half is None else (bool(half) and half_policy.is_half(code))
         return FrameVerdict(
             index=index,
             kind=kind,
@@ -262,11 +337,16 @@ class Dispatcher:
             ns=ns,
             nr=nr,
             hex_slice=hx,
+            payload_complete=payload_complete,
+            completeness=half_policy.completeness(half_info, payload_complete),
+            half_info=half_info,
         )
 
     def _from_view(self, index, hx, view: AsduView, disposition, code, detail, ns, nr) -> FrameVerdict:
         reason = explain(code, detail) if code else ""
         ioa = view.objects[0].ioa if view.objects else None
+        half_info = bool(code) and half_policy.is_half(code)
+        payload_complete = not code or not half_info
         return FrameVerdict(
             index=index,
             kind="I",
@@ -283,4 +363,7 @@ class Dispatcher:
             ns=ns,
             nr=nr,
             hex_slice=hx,
+            payload_complete=payload_complete,
+            completeness=half_policy.completeness(half_info, payload_complete),
+            half_info=half_info,
         )

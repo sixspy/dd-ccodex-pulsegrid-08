@@ -9,7 +9,7 @@
 | 5 | I/S/U乱序 | `cuts/cut05_isu_disorder.py` |
 | 6 | 时钟同步畸形 | `cuts/cut06_clock_malformed.py` |
 | 7 | 双主站争用 | `cuts/cut07_dual_master.py` |
-| 8 | 信息体半截 | `cuts/cut08_info_half.py` |
+| 8 | 信息体半截 | `cuts/cut08_info_half.py`（已武装·乙路径） |
 | 9 | 序列号回绕 | `cuts/cut09_seq_wrap.py` |
 | 10 | 测试帧冒充正式 | `cuts/cut10_test_as_formal.py` |
 | 11 | 激活确认迟到覆盖 | `cuts/cut11_late_act_cover.py` |
